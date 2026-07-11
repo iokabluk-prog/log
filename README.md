@@ -421,3 +421,184 @@ http {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
 }
+# Создадим шаблон logrotate-remote.j2
+vagrant@ansible01:~/ansible-nginx-log$ sudo nano ./templates/logrotate-remote.j2
+# Ротация логов с удаленных серверов
+{{ log_storage_dir }}/nginx/*.log {
+    daily
+    rotate {{ log_retention_days }}
+    missingok
+    notifempty
+    compress
+    delaycompress
+    sharedscripts
+    postrotate
+        systemctl kill -s HUP rsyslog
+    endscript
+    create 0640 syslog syslog
+    maxsize 100M
+}
+# Проверим структуру
+vagrant@ansible01:~/ansible-nginx-log$ ls -la templates/
+total 20
+drwxrwxr-x 2 vagrant vagrant 4096 Jul 11 07:49 .
+drwxrwxr-x 3 vagrant vagrant 4096 Jul 11 07:46 ..
+-rw-r--r-- 1 root    root     343 Jul 11 07:49 logrotate-remote.j2
+-rw-r--r-- 1 root    root    3172 Jul 11 07:40 nginx.conf.j2
+-rw-r--r-- 1 root    root    1094 Jul 11 07:10 rsyslog-server.conf.j2
+# Проверим inventory 
+vagrant@ansible01:~/ansible-nginx-log$ ansible-inventory -i inventory.ini --list
+{
+    "_meta": {
+        "hostvars": {
+            "192.168.56.10": {
+                "ansible_python_interpreter": "/usr/bin/python3",
+                "ansible_ssh_common_args": "-o StrictHostKeyChecking=no",
+                "ansible_ssh_private_key_file": "/home/vagrant/.ssh/id_rsa",
+                "ansible_user": "vagrant",
+                "log_server": "192.168.56.15",
+                "log_server_port": 514,
+                "nginx_port": 80,
+                "nginx_root": "/var/www/html",
+                "nginx_user": "www-data"
+            },
+            "192.168.56.15": {
+                "ansible_python_interpreter": "/usr/bin/python3",
+                "ansible_ssh_common_args": "-o StrictHostKeyChecking=no",
+                "ansible_ssh_private_key_file": "/home/vagrant/.ssh/id_rsa",
+                "ansible_user": "vagrant",
+                "log_protocol": "udp",
+                "log_retention_days": 30,
+                "log_server_port": 514,
+                "log_storage_dir": "/var/log/remote"
+            }
+        }
+    },
+    "all": {
+        "children": [
+            "ungrouped",
+            "webservers",
+            "logservers"
+        ]
+    },
+    "logservers": {
+        "hosts": [
+            "192.168.56.15"
+        ]
+    },
+    "webservers": {
+        "hosts": [
+            "192.168.56.10"
+        ]
+    }
+}
+# Создадим SSH ключи и скопируем их на серверы
+vagrant@ansible01:~/ansible-nginx-log$ ssh-keygen -t rsa -b 2048 -f ~/.ssh/id_rsa -N ""
+Generating public/private rsa key pair.
+/home/vagrant/.ssh/id_rsa already exists.
+Overwrite (y/n)? y
+Your identification has been saved in /home/vagrant/.ssh/id_rsa
+Your public key has been saved in /home/vagrant/.ssh/id_rsa.pub
+The key fingerprint is:
+SHA256:SpdvC8nZKqqC1duVp0fZb079p/hvX5V61Egegqo5dDo vagrant@ansible01
+The key's randomart image is:
++---[RSA 2048]----+
+|                 |
+|           .     |
+|          . . o  |
+|         o   + oo|
+|   .  o S. o  ooo|
+|  . .o Oo=+ . o..|
+|..   oE.=++  o..o|
+|o   . oo.+.. o+ =|
+| ..... .... .+++*|
++----[SHA256]-----+
+# Копируем ключа на веб-сервер
+vagrant@ansible01:~/ansible-nginx-log$ ssh-copy-id vagrant@192.168.56.10
+/usr/bin/ssh-copy-id: INFO: Source of key(s) to be installed: "/home/vagrant/.ssh/id_rsa.pub"
+/usr/bin/ssh-copy-id: INFO: attempting to log in with the new key(s), to filter out any that are already installed
+/usr/bin/ssh-copy-id: INFO: 1 key(s) remain to be installed -- if you are prompted now it is to install the new keys
+vagrant@192.168.56.10's password:
+
+Number of key(s) added: 1
+
+Now try logging into the machine, with:   "ssh 'vagrant@192.168.56.10'"
+and check to make sure that only the key(s) you wanted were added.
+# Копируем ключа на log-сервер
+vagrant@ansible01:~/ansible-nginx-log$ ssh-copy-id vagrant@192.168.56.15
+/usr/bin/ssh-copy-id: INFO: Source of key(s) to be installed: "/home/vagrant/.ssh/id_rsa.pub"
+/usr/bin/ssh-copy-id: INFO: attempting to log in with the new key(s), to filter out any that are already installed
+/usr/bin/ssh-copy-id: INFO: 1 key(s) remain to be installed -- if you are prompted now it is to install the new keys
+vagrant@192.168.56.15's password:
+
+Number of key(s) added: 1
+
+Now try logging into the machine, with:   "ssh 'vagrant@192.168.56.15'"
+and check to make sure that only the key(s) you wanted were added.
+# Проверка соединения 
+vagrant@ansible01:~/ansible-nginx-log$ ansible -i inventory.ini all -m ping
+192.168.56.15 | SUCCESS => {
+    "changed": false,
+    "ping": "pong"
+}
+192.168.56.10 | SUCCESS => {
+    "changed": false,
+    "ping": "pong"
+}
+# Проверим запуск playbook 
+vagrant@ansible01:~/ansible-nginx-log$ ansible-playbook -i inventory.ini playbook.yml --check
+# Запустим полный playbook
+vagrant@ansible01:~/ansible-nginx-log$ ansible-playbook -i inventory.ini playbook.yml
+# Проверим доступность веб-сервера 
+vagrant@ansible01:~/ansible-nginx-log$ curl http://192.168.56.10
+<!DOCTYPE html>
+<html>
+<head><title>Nginx с отправкой логов</title></head>
+<body>
+  <h1>Nginx работает!</h1>
+  <p>Сервер: web</p>
+  <p>IP: 10.0.2.15</p>
+  <p>Логи отправляются на: 192.168.56.15:514</p>
+</body>
+</html>
+
+# Проверим наличие access log на сервере логов
+vagrant@log:~$ ls  /var/log/remote/nginx/                              web-access.log
+vagrant@log:~$ sudo tail -f /var/log/remote/nginx/web-access.log
+Jul 11 09:17:37 web nginx_access: 192.168.56.11 - - [11/Jul/2026:09:17:37 +0000] "GET / HTTP/1.1" 200 265 "-" "curl/7.81.0" "-"
+Jul 11 09:17:47 web nginx_access: 192.168.56.1 - - [11/Jul/2026:09:17:47 +0000] "GET / HTTP/1.1" 200 226 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36" "-"
+Jul 11 09:17:55 web nginx_access: 192.168.56.1 - - [11/Jul/2026:09:17:55 +0000] "GET / HTTP/1.1" 304 0 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36" "-"
+Jul 11 09:17:56 web nginx_access: 192.168.56.1 - - [11/Jul/2026:09:17:56 +0000] "GET / HTTP/1.1" 304 0 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36" "-"
+Jul 11 09:26:15 web nginx_access: 127.0.0.1 - - [11/Jul/2026:09:26:15 +0000] "GET / HTTP/1.1" 200 265 "-" "ansible-httpget" "-"
+Jul 11 09:27:12 web nginx_access: 192.168.56.11 - - [11/Jul/2026:09:27:12 +0000] "GET / HTTP/1.1" 200 265 "-" "curl/7.81.0" "-"
+Jul 11 09:27:24 web nginx_access: 192.168.56.1 - - [11/Jul/2026:09:27:24 +0000] "GET / HTTP/1.1" 304 0 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36" "-"
+Jul 11 09:31:04 web nginx_access: 192.168.56.11 - - [11/Jul/2026:09:31:04 +0000] "GET / HTTP/1.1" 200 265 "-" "curl/7.81.0" "-
+# Поскольку наше приложение работает без ошибок, файл nginx_error.log не будет создан. Чтобы сгенерировать ошибку, можно переместить файл веб-страницы, который открывает nginx - mv /var/www/html/index.nginx-debian.html /var/www/ 
+vagrant@web:~$ cat /var/www/html/index.html
+<!DOCTYPE html>
+<html>
+<head><title>Nginx с отправкой логов</title></head>
+<body>
+  <h1>Nginx работает!</h1>
+  <p>Сервер: web</p>
+  <p>IP: 10.0.2.15</p>
+  <p>Логи отправляются на: 192.168.56.15:514</p>
+</body>
+</html>
+vagrant@web:~$ sudo mv /var/www/html/index.html /var/www/
+
+# Получаем ошибку при открытии
+vagrant@ansible01:~/ansible-nginx-log$ curl http://192.168.56.10
+<html>
+<head><title>403 Forbidden</title></head>
+<body>
+<center><h1>403 Forbidden</h1></center>
+<hr><center>nginx</center>
+</body>
+</html>
+
+ # На веб сервере появился файл error log
+ vagrant@log:~$ ls  /var/log/remote/nginx/
+web-access.log  web-error.log
+vagrant@log:~$ sudo tail -f /var/log/remote/nginx/web-error.log
+Jul 11 09:38:21 web nginx_error: 2026/07/11 09:38:21 [error] 6098#6098: *6 directory index of "/var/www/html/" is forbidden, client: 192.168.56.11, server: _, request: "GET / HTTP/1.1", host: "192.168.56.10"
