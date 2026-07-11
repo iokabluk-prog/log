@@ -65,7 +65,7 @@ vagrant@web:~$ date
 Sat Jul 11 06:01:14 UTC 2026
 root@log:~# date
 Sat Jul 11 06:01:10 UTC 2026
-# На сервере ansible создаем каталог пректа
+# На сервере ansible создаем каталог пректа, далее установку nginx, настройку аудита, rsyslog будем делать через playbook ansible
 vagrant@ansible01:~$ mkdir ansible-nginx-log
 # Создаем файл inventory.ini 
 cd /home/vagrant/ansible-nginx-log
@@ -905,7 +905,7 @@ Jul 11 09:26:15 web nginx_access: 127.0.0.1 - - [11/Jul/2026:09:26:15 +0000] "GE
 Jul 11 09:27:12 web nginx_access: 192.168.56.11 - - [11/Jul/2026:09:27:12 +0000] "GET / HTTP/1.1" 200 265 "-" "curl/7.81.0" "-"
 Jul 11 09:27:24 web nginx_access: 192.168.56.1 - - [11/Jul/2026:09:27:24 +0000] "GET / HTTP/1.1" 304 0 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36" "-"
 Jul 11 09:31:04 web nginx_access: 192.168.56.11 - - [11/Jul/2026:09:31:04 +0000] "GET / HTTP/1.1" 200 265 "-" "curl/7.81.0" "-
-# Поскольку наше приложение работает без ошибок, файл nginx_error.log не будет создан. Чтобы сгенерировать ошибку, можно переместить файл веб-страницы, который открывает nginx - mv /var/www/html/index.nginx-debian.html /var/www/ 
+# Поскольку наше приложение работает без ошибок, файл nginx_error.log не будет создан. Чтобы сгенерировать ошибку, можно переместить файл веб-страницы, который открывает nginx - mv /var/www/html/index.html /var/www/ 
 vagrant@web:~$ cat /var/www/html/index.html
 <!DOCTYPE html>
 <html>
