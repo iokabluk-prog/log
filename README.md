@@ -44,4 +44,4 @@ Vagrant.configure("2") do |config|
   config.vm.box_url = "file://C:/vagrant_projects/my_vm/log/ubuntu-jammy64.box"
   config.vm.boot_timeout = 600
 end
-
+# Для правильной работы c логами, нужно, чтобы на всех хостах было настроено одинаковое время.
