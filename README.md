@@ -597,8 +597,21 @@ vagrant@ansible01:~/ansible-nginx-log$ curl http://192.168.56.10
 </body>
 </html>
 
- # На веб сервере появился файл error log
+ # На веб-сервере появился файл error log
  vagrant@log:~$ ls  /var/log/remote/nginx/
 web-access.log  web-error.log
 vagrant@log:~$ sudo tail -f /var/log/remote/nginx/web-error.log
 Jul 11 09:38:21 web nginx_error: 2026/07/11 09:38:21 [error] 6098#6098: *6 directory index of "/var/www/html/" is forbidden, client: 192.168.56.11, server: _, request: "GET / HTTP/1.1", host: "192.168.56.10"
+
+# Проверка отправки логов аудита на веб-сервере
+vagrant@web:~$ sudo logger -t nginx-audit "Test audit message"
+vagrant@web:~$ sudo tail -f /var/log/syslog | grep nginx-audit
+Jul 11 10:02:50 web nginx-audit: Test audit message
+# Проверка на сервере логов
+vagrant@log:~$ sudo grep "nginx-audit" /var/log/syslog | tail -20
+Jul 11 09:54:46 web nginx-audit: Test audit log
+Jul 11 10:00:42 web nginx-audit: Тестовое сообщение аудита от Ansible
+Jul 11 10:02:50 web nginx-audit: Test audit message
+Jul 11 10:03:19 web nginx-audit-status Статус аудита Nginx: OK
+
+
