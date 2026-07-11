@@ -1,0 +1,30 @@
+# Конфигурация для приема логов с веб-серверов
+
+# Создание шаблона для имен файлов
+$template RemoteAccessLogs,"{{ log_storage_dir }}/nginx/%HOSTNAME%-access.log"
+$template RemoteErrorLogs,"{{ log_storage_dir }}/nginx/%HOSTNAME%-error.log"
+
+# Правила для логов Nginx с тегами
+if $programname == 'nginx_access' then {
+    action(type="omfile" dynaFile="RemoteAccessLogs")
+    stop
+}
+
+if $programname == 'nginx_error' then {
+    action(type="omfile" dynaFile="RemoteErrorLogs")
+    stop
+}
+
+# Сохранение всех сообщений в общий файл
+local7.*    {{ log_storage_dir }}/nginx/all.log
+
+# Дополнительный шаблон с датой
+$template PerHostLog,"{{ log_storage_dir }}/nginx/%HOSTNAME%-%$YEAR%-%$MONTH%-%$DAY%.log"
+local7.*    ?PerHostLog
+
+# Настройки для предотвращения дублирования
+$RepeatedMsgReduction on
+
+# Ограничение размера очереди
+$MainMsgQueueSize 100000
+$MainMsgQueueDequeueBatchSize 1000

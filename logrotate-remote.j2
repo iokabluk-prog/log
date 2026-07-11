@@ -1,0 +1,15 @@
+# Ротация логов с удаленных серверов
+{{ log_storage_dir }}/nginx/*.log {
+    daily
+    rotate {{ log_retention_days }}
+    missingok
+    notifempty
+    compress
+    delaycompress
+    sharedscripts
+    postrotate
+        systemctl kill -s HUP rsyslog
+    endscript
+    create 0640 syslog syslog
+    maxsize 100M
+}
