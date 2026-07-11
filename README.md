@@ -45,3 +45,29 @@ Vagrant.configure("2") do |config|
   config.vm.boot_timeout = 600
 end
 # Для правильной работы c логами, нужно, чтобы на всех хостах было настроено одинаковое время.
+vagrant@web:~$ timedatectl
+               Local time: Sat 2026-07-11 05:59:29 UTC
+           Universal time: Sat 2026-07-11 05:59:29 UTC
+                 RTC time: Sat 2026-07-11 05:55:44
+                Time zone: Etc/UTC (UTC, +0000)
+System clock synchronized: yes
+              NTP service: active
+          RTC in local TZ: no
+root@log:~# timedatectl
+               Local time: Sat 2026-07-11 05:59:38 UTC
+           Universal time: Sat 2026-07-11 05:59:38 UTC
+                 RTC time: Sat 2026-07-11 05:56:28
+                Time zone: Etc/UTC (UTC, +0000)
+System clock synchronized: yes
+              NTP service: active
+          RTC in local TZ: no
+vagrant@web:~$ date
+Sat Jul 11 06:01:14 UTC 2026
+root@log:~# date
+Sat Jul 11 06:01:10 UTC 2026
+# На сервере ansible создаем каталог пректа
+vagrant@ansible01:~$ mkdir ansible-nginx-log
+# Создаем файл inventory.ini 
+[webservers]
+192.168.56.10 ansible_user=root ansible_ssh_private_key_file=~/.ssh/id_rsa
+
