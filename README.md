@@ -99,39 +99,41 @@ log_retention_days=30
 # Создадим playbook.yml
 vagrant@ansible01:~$ sudo nano ./ansible-nginx-log/playbook.yml
 ---
-- name: Установка и настройка Nginx с отправкой логов на syslog
+- name: Установка и настройка Nginx с отправкой логов и AUDITD
   hosts: webservers
   become: yes
   vars:
-    nginx_port: 80
-    nginx_root: /var/www/html
     nginx_user: www-data
-    # Настройки для отправки логов
+    nginx_root: /var/www/html
     log_server: "192.168.56.15"
     log_server_port: 514
-    log_protocol: "udp"
-    
+    audit_log_dir: /var/log/nginx-audit
+
   tasks:
-    # 1. Обновление кэша пакетов APT
+    # ==========================================
+    # БАЗОВАЯ УСТАНОВКА
+    # ==========================================
     - name: Обновление кэша apt
       apt:
         update_cache: yes
         cache_valid_time: 3600
 
-    # 2. Установка Nginx
-    - name: Установка Nginx
+    - name: Установка Nginx и auditd
       apt:
-        name: nginx
+        name:
+          - nginx
+          - nginx-common
+          - nginx-core
+          - auditd
+          - audispd-plugins
+          - rsyslog
         state: present
+        force: yes
 
-    # 3. Установка rsyslog для отправки логов
-    - name: Установка rsyslog
-      apt:
-        name: rsyslog
-        state: present
-
-    # 4. Создание директории для логов
-    - name: Создание директории для логов
+    # ==========================================
+    # СОЗДАНИЕ ДИРЕКТОРИЙ
+    # ==========================================
+    - name: Создание директории для логов Nginx
       file:
         path: /var/log/nginx
         state: directory
@@ -139,157 +141,523 @@ vagrant@ansible01:~$ sudo nano ./ansible-nginx-log/playbook.yml
         group: "{{ nginx_user }}"
         mode: '0755'
 
-    # 5. Создание файлов логов
-    - name: Создание access.log
+    - name: Создание директории для аудита
       file:
-        path: /var/log/nginx/access.log
+        path: "{{ audit_log_dir }}"
+        state: directory
+        owner: syslog
+        group: adm
+        mode: '0755'
+
+    - name: Создание файлов логов
+      file:
+        path: "{{ item }}"
         state: touch
         owner: "{{ nginx_user }}"
         group: "{{ nginx_user }}"
         mode: '0644'
+      loop:
+        - /var/log/nginx/access.log
+        - /var/log/nginx/error.log
 
-    - name: Создание error.log
+    - name: Создание файлов логов аудита
       file:
-        path: /var/log/nginx/error.log
+        path: "{{ item }}"
         state: touch
-        owner: "{{ nginx_user }}"
-        group: "{{ nginx_user }}"
-        mode: '0644'
+        owner: syslog
+        group: adm
+        mode: '0640'
+      loop:
+        - "{{ audit_log_dir }}/audit-remote.log"
+        - "{{ audit_log_dir }}/nginx-audit.log"
+        - "{{ audit_log_dir }}/audisp.log"
+        - "{{ audit_log_dir }}/audit-analysis.log"
 
-    # 6. Запуск и автозапуск Nginx
-    - name: Запуск и включение Nginx
+    # ==========================================
+    # НАСТРОЙКА AUDITD
+    # ==========================================
+    - name: Настройка auditd для отслеживания конфигов Nginx
+      copy:
+        dest: /etc/audit/rules.d/nginx-audit.rules
+        content: |
+          # Аудит конфигурационных файлов Nginx
+          -w /etc/nginx/nginx.conf -p wa -k nginx_config
+          -w /etc/nginx/sites-available/ -p wa -k nginx_sites
+          -w /etc/nginx/sites-enabled/ -p wa -k nginx_sites
+          -w /etc/nginx/conf.d/ -p wa -k nginx_conf
+          -w /etc/nginx/modules-enabled/ -p wa -k nginx_modules
+          -w /etc/nginx/snippets/ -p wa -k nginx_snippets
+
+          # Аудит логов Nginx
+          -w /var/log/nginx/ -p wa -k nginx_logs
+
+          # Аудит исполняемых файлов Nginx
+          -w /usr/sbin/nginx -p x -k nginx_binary
+
+          # Аудит процессов Nginx
+          -a always,exit -F arch=b64 -S execve -F exe=/usr/sbin/nginx -k nginx_process
+
+          # Аудит изменений прав доступа к конфигам
+          -a always,exit -F arch=b64 -S chmod -F path=/etc/nginx/nginx.conf -k nginx_permissions
+          -a always,exit -F arch=b64 -S chown -F path=/etc/nginx/nginx.conf -k nginx_permissions
+        owner: root
+        group: root
+        mode: '0640'
+      notify: restart auditd
+
+    - name: Включение и запуск auditd
       service:
-        name: nginx
+        name: auditd
         state: started
         enabled: yes
 
-    # 7. Настройка nginx.conf для отправки логов
-    - name: Настройка nginx.conf для отправки логов
+    # ==========================================
+    # НАСТРОЙКА RSYSLOG ДЛЯ ОТПРАВКИ ЛОГОВ АУДИТА
+    # ==========================================
+    - name: Настройка rsyslog для отправки логов аудита
+      copy:
+        dest: /etc/rsyslog.d/99-audit-forward.conf
+        content: |
+          # Отправка логов аудита на удаленный сервер
+
+          # Шаблон для форматирования сообщений
+          $template AuditForwardFormat,"<%PRI%>%TIMESTAMP% %HOSTNAME% audit: %msg%"
+
+          # Сохранение локальной копии и отправка auditd логов
+          if $programname == 'auditd' then {
+              action(type="omfile" file="/var/log/nginx-audit/audit-remote.log")
+              action(type="omfwd" target="{{ log_server }}" port="{{ log_server_port }}" protocol="udp" template="AuditForwardFormat")
+          }
+
+          # Сохранение локальной копии и отправка nginx-audit логов
+          if $programname == 'nginx-audit' then {
+              action(type="omfile" file="/var/log/nginx-audit/nginx-audit.log")
+              action(type="omfwd" target="{{ log_server }}" port="{{ log_server_port }}" protocol="udp")
+          }
+
+          # Отправка authpriv логов на сервер
+          if $syslogfacility-text == 'authpriv' then {
+              action(type="omfwd" target="{{ log_server }}" port="{{ log_server_port }}" protocol="udp")
+          }
+
+          # Отправка local6 логов (от audisp)
+          if $syslogfacility-text == 'local6' then {
+              action(type="omfile" file="/var/log/nginx-audit/audisp.log")
+              action(type="omfwd" target="{{ log_server }}" port="{{ log_server_port }}" protocol="udp")
+          }
+        owner: root
+        group: root
+        mode: '0644'
+      notify: restart rsyslog
+
+    - name: Настройка audisp для отправки событий в syslog
+      lineinfile:
+        path: /etc/audit/auditd.conf
+        regexp: '^disp_qos'
+        line: 'disp_qos = lossy'
+      notify: restart auditd
+
+    - name: Включение плагина syslog для audisp
+      copy:
+        dest: /etc/audit/plugins.d/syslog.conf
+        content: |
+          active = yes
+          direction = out
+          path = /sbin/audisp-syslog
+          type = always
+          args = LOG_LOCAL6
+          format = string
+        owner: root
+        group: root
+        mode: '0640'
+      notify: restart auditd
+
+    - name: Настройка syslog для приема событий от audisp
+      lineinfile:
+        path: /etc/rsyslog.conf
+        line: 'local6.*    /var/log/nginx-audit/audisp.log'
+        insertafter: '^#.*local6'
+      notify: restart rsyslog
+
+    # ==========================================
+    # НАСТРОЙКА ПРАВ НА ЛОГИ AUDITD
+    # ==========================================
+    - name: Настройка прав на логи auditd
+      copy:
+        dest: /etc/audit/auditd.conf
+        content: |
+          log_file = /var/log/audit/audit.log
+          log_format = RAW
+          log_group = adm
+          priority_boost = 4
+          flush = INCREMENTAL_ASYNC
+          freq = 50
+          num_logs = 5
+          disp_qos = lossy
+          dispatcher = /sbin/audispd
+          name_format = HOSTNAME
+          max_log_file = 50
+          max_log_file_action = ROTATE
+          space_left = 75
+          space_left_action = SYSLOG
+          action_mail_acct = root
+          admin_space_left = 50
+          admin_space_left_action = SUSPEND
+          disk_full_action = SUSPEND
+          disk_error_action = SUSPEND
+          use_libwrap = yes
+          tcp_listen_port = 60
+          tcp_max_per_addr = 1
+          tcp_client_max_idle = 0
+          enable_krb5 = no
+          krb5_principal = auditd
+        owner: root
+        group: root
+        mode: '0640'
+      notify: restart auditd
+
+    # ==========================================
+    # СКРИПТЫ ДЛЯ АУДИТА
+    # ==========================================
+    - name: Создание скрипта анализа логов auditd
+      copy:
+        dest: /usr/local/bin/audit-nginx.sh
+        content: |
+          #!/bin/bash
+          DATE=$(date '+%Y-%m-%d %H:%M:%S')
+          LOG_FILE="/var/log/nginx-audit/audit-analysis.log"
+
+          echo "=========================================" >> $LOG_FILE
+          echo "АУДИТ КОНФИГУРАЦИИ NGINX - $DATE" >> $LOG_FILE
+          echo "=========================================" >> $LOG_FILE
+          echo "" >> $LOG_FILE
+
+          echo "=== ИЗМЕНЕНИЯ КОНФИГУРАЦИЙ ===" >> $LOG_FILE
+          ausearch -k nginx_config -ts recent -i 2>/dev/null >> $LOG_FILE
+          ausearch -k nginx_sites -ts recent -i 2>/dev/null >> $LOG_FILE
+          ausearch -k nginx_conf -ts recent -i 2>/dev/null >> $LOG_FILE
+
+          echo "" >> $LOG_FILE
+          echo "=== ИЗМЕНЕНИЯ ПРАВ ДОСТУПА ===" >> $LOG_FILE
+          ausearch -k nginx_permissions -ts recent -i 2>/dev/null >> $LOG_FILE
+
+          echo "" >> $LOG_FILE
+          echo "=== ЗАПУСКИ NGINX ===" >> $LOG_FILE
+          ausearch -k nginx_binary -ts recent -i 2>/dev/null >> $LOG_FILE
+
+          echo "" >> $LOG_FILE
+          echo "=== ПРОЦЕССЫ NGINX ===" >> $LOG_FILE
+          ausearch -k nginx_process -ts recent -i 2>/dev/null >> $LOG_FILE
+
+          echo "" >> $LOG_FILE
+          echo "=========================================" >> $LOG_FILE
+
+          cat $LOG_FILE | logger -n {{ log_server }} -P {{ log_server_port }} -t nginx-audit
+          logger -t nginx-audit "Выполнен анализ логов auditd"
+
+          echo "Анализ завершен. Лог: $LOG_FILE"
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Создание скрипта мониторинга в реальном времени
+      copy:
+        dest: /usr/local/bin/audit-tail.sh
+        content: |
+          #!/bin/bash
+          echo "Мониторинг аудита Nginx запущен..."
+          echo "Нажмите Ctrl+C для выхода"
+          echo ""
+
+          RED='\033[0;31m'
+          GREEN='\033[0;32m'
+          YELLOW='\033[1;33m'
+          NC='\033[0m'
+
+          tail -f /var/log/audit/audit.log | while read line; do
+              if echo "$line" | grep -q "nginx_config\|nginx_sites\|nginx_conf"; then
+                  echo -e "${RED}[CONFIG] ${NC}$line"
+                  echo "$line" | logger -n {{ log_server }} -P {{ log_server_port }} -t nginx-audit
+              elif echo "$line" | grep -q "nginx_permissions"; then
+                  echo -e "${YELLOW}[PERMISSIONS] ${NC}$line"
+                  echo "$line" | logger -n {{ log_server }} -P {{ log_server_port }} -t nginx-audit
+              elif echo "$line" | grep -q "nginx_binary\|nginx_process"; then
+                  echo -e "${GREEN}[PROCESS] ${NC}$line"
+                  echo "$line" | logger -n {{ log_server }} -P {{ log_server_port }} -t nginx-audit
+              fi
+          done
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Создание скрипта проверки статуса аудита
+      copy:
+        dest: /usr/local/bin/audit-status.sh
+        content: |
+          #!/bin/bash
+          echo "========================================="
+          echo "СТАТУС АУДИТА NGINX"
+          echo "========================================="
+          echo ""
+
+          echo "1. ПРАВИЛА AUDITD:"
+          echo "-----------------------------------------"
+          auditctl -l | grep nginx
+          echo ""
+
+          echo "2. СТАТУС AUDITD:"
+          echo "-----------------------------------------"
+          systemctl status auditd --no-pager | grep -E "Active|Main PID"
+          echo ""
+
+          echo "3. ОТПРАВКА НА СЕРВЕР ЛОГОВ:"
+          echo "-----------------------------------------"
+          echo "Сервер: {{ log_server }}:{{ log_server_port }}"
+          echo ""
+
+          echo "4. ПОСЛЕДНИЕ ИЗМЕНЕНИЯ (10 записей):"
+          echo "-----------------------------------------"
+          ausearch -k nginx_config -ts recent -m 10 -i 2>/dev/null | tail -30
+          echo ""
+
+          echo "5. РАЗМЕР ЛОГА АУДИТА:"
+          echo "-----------------------------------------"
+          ls -lh /var/log/audit/audit.log
+          echo ""
+
+          echo "6. КОЛИЧЕСТВО ЗАПИСЕЙ ПО КАТЕГОРИЯМ:"
+          echo "-----------------------------------------"
+          for key in nginx_config nginx_sites nginx_conf nginx_permissions nginx_binary nginx_process; do
+              count=$(ausearch -k $key -ts today -i 2>/dev/null | grep -c "time->")
+              echo "$key: $count записей"
+          done
+          echo ""
+
+          echo "7. ЛОКАЛЬНЫЕ ЛОГИ АУДИТА:"
+          echo "-----------------------------------------"
+          ls -la /var/log/nginx-audit/
+          echo ""
+
+          echo "========================================="
+
+          echo "Статус аудита Nginx: OK" | logger -n {{ log_server }} -P {{ log_server_port }} -t nginx-audit-status
+        owner: root
+        group: root
+        mode: '0755'
+
+    # ==========================================
+    # НАСТРОЙКА РОТАЦИИ ЛОГОВ
+    # ==========================================
+    - name: Настройка logrotate для логов аудита
+      copy:
+        dest: /etc/logrotate.d/nginx-audit
+        content: |
+          /var/log/nginx-audit/*.log {
+              weekly
+              rotate 4
+              compress
+              missingok
+              notifempty
+              create 0640 syslog adm
+              postrotate
+                  /bin/systemctl kill -s HUP auditd
+                  /bin/systemctl kill -s HUP rsyslog
+              endscript
+          }
+        owner: root
+        group: root
+        mode: '0644'
+
+    # ==========================================
+    # НАСТРОЙКА NGINX С ПОДДЕРЖКОЙ UTF-8
+    # ==========================================
+    - name: Настройка nginx.conf
       template:
         src: templates/nginx.conf.j2
         dest: /etc/nginx/nginx.conf
         owner: root
         group: root
         mode: '0644'
-      notify: 
-        - test nginx config
-        - reload nginx
+        backup: yes
+      notify: reload nginx
 
-    # 8. Создание тестовой страницы
-    - name: Создание индексной страницы
+    - name: Создание дефолтного сайта с кодировкой
       copy:
+        dest: /etc/nginx/sites-available/default
         content: |
-          <!DOCTYPE html>
-          <html lang="ru">
-          <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <title>Nginx на Ubuntu</title>
-            <style>
-              body {
-                font-family: Arial, sans-serif;
-                max-width: 800px;
-                margin: 50px auto;
-                padding: 20px;
-                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                color: white;
-                text-align: center;
-              }
-              h1 { font-size: 3em; margin-bottom: 10px; }
-              .info { background: rgba(255,255,255,0.2); padding: 20px; border-radius: 10px; }
-              .success { color: #4CAF50; font-weight: bold; }
-              .log-info { 
-                background: rgba(0,0,0,0.3); 
-                padding: 15px; 
-                border-radius: 10px; 
-                margin-top: 20px;
-                font-family: monospace;
-                text-align: left;
-              }
-            </style>
-          </head>
-          <body>
-            <h1>✅ Nginx успешно установлен!</h1>
-            <div class="info">
-              <p><strong>Сервер:</strong> {{ ansible_hostname }}</p>
-              <p><strong>IP-адрес:</strong> {{ ansible_default_ipv4.address }}</p>
-              <p><strong>ОС:</strong> {{ ansible_distribution }} {{ ansible_distribution_version }}</p>
-              <p class="success">Установка выполнена через Ansible</p>
-            </div>
-            <div class="log-info">
-              <p><strong>📋 Настройки логирования:</strong></p>
-              <p>🔹 Локальный access_log: /var/log/nginx/access.log</p>
-              <p>🔹 Локальный error_log: /var/log/nginx/error.log</p>
-              <p>🔹 Удаленный сервер: syslog:server=192.168.56.15:514</p>
-              <p>🔹 Формат логов: combined и JSON</p>
-            </div>
-          </body>
-          </html>
-        dest: "{{ nginx_root }}/index.html"
-        owner: "{{ nginx_user }}"
-        group: "{{ nginx_user }}"
-        mode: '0644'
+          server {
+              listen 80 default_server;
+              listen [::]:80 default_server;
+              root /var/www/html;
+              index index.html index.htm;
+              server_name _;
 
-    # 9. Проверка конфигурации Nginx
+              charset utf-8;
+              add_header Content-Type "text/html; charset=utf-8";
+
+              location / {
+                  try_files $uri $uri/ =404;
+              }
+
+              location ~* \.(jpg|jpeg|png|gif|ico|css|js)$ {
+                  expires 1y;
+                  add_header Cache-Control "public, immutable";
+              }
+          }
+        owner: root
+        group: root
+        mode: '0644'
+      notify: reload nginx
+
+    - name: Активация сайта
+      file:
+        src: /etc/nginx/sites-available/default
+        dest: /etc/nginx/sites-enabled/default
+        state: link
+        force: yes
+
     - name: Проверка конфигурации Nginx
       command: nginx -t
       register: nginx_test
       changed_when: false
-      ignore_errors: yes
 
-    - name: Вывод результата проверки конфигурации
-      debug:
-        msg: "{{ nginx_test.stdout_lines }}"
+    - name: Запуск Nginx
+      service:
+        name: nginx
+        state: started
+        enabled: yes
 
-    # 10. Проверка отправки логов
-    - name: Генерация тестовых запросов
+    # ==========================================
+    # ТЕСТОВАЯ СТРАНИЦА С UTF-8
+    # ==========================================
+    - name: Создание индексной страницы
+      copy:
+        dest: "{{ nginx_root }}/index.html"
+        content: |
+          <!DOCTYPE html>
+          <html lang="ru">
+          <head>
+              <meta charset="UTF-8">
+              <meta name="viewport" content="width=device-width, initial-scale=1.0">
+              <title>✅ Nginx с аудитом работает!</title>
+              <style>
+                  body {
+                      font-family: Arial, Helvetica, sans-serif;
+                      max-width: 800px;
+                      margin: 50px auto;
+                      padding: 20px;
+                      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                      color: white;
+                      text-align: center;
+                      border-radius: 10px;
+                  }
+                  h1 { font-size: 2.5em; margin-bottom: 10px; }
+                  .info {
+                      background: rgba(255,255,255,0.2);
+                      padding: 20px;
+                      border-radius: 10px;
+                      margin: 20px 0;
+                  }
+                  .success { color: #4CAF50; font-weight: bold; }
+                  .audit-info {
+                      background: rgba(0,0,0,0.3);
+                      padding: 15px;
+                      border-radius: 10px;
+                      margin-top: 20px;
+                      text-align: left;
+                      font-family: monospace;
+                  }
+                  ul { list-style: none; padding: 0; }
+                  li { padding: 5px 0; }
+              </style>
+          </head>
+          <body>
+              <h1>✅ Nginx с аудитом работает!</h1>
+              <div class="info">
+                  <p><strong>🌐 Сервер:</strong> {{ ansible_hostname }}</p>
+                  <p><strong>📡 IP-адрес:</strong> {{ ansible_default_ipv4.address }}</p>
+                  <p><strong>🖥️ ОС:</strong> {{ ansible_distribution }} {{ ansible_distribution_version }}</p>
+                  <p class="success">✅ Установка выполнена через Ansible</p>
+              </div>
+
+              <div class="audit-info">
+                  <p><strong>📋 Настройки логирования:</strong></p>
+                  <ul>
+                      <li>📄 Access log: /var/log/nginx/access.log</li>
+                      <li>📄 Error log: /var/log/nginx/error.log</li>
+                      <li>📤 syslog сервер: {{ log_server }}:{{ log_server_port }}</li>
+                  </ul>
+                  <hr>
+                  <p><strong>🔒 Настройки аудита (auditd):</strong></p>
+                  <ul>
+                      <li>📁 Логи аудита: /var/log/audit/audit.log</li>
+                      <li>📊 Анализ: /var/log/nginx-audit/audit-analysis.log</li>
+                      <li>📤 Отправка на сервер: {{ log_server }}:{{ log_server_port }}</li>
+                  </ul>
+              </div>
+
+              <p style="margin-top: 30px; font-size: 0.8em; opacity: 0.8;">
+                  ⏰ {{ ansible_date_time.date }} {{ ansible_date_time.time }}
+              </p>
+          </body>
+          </html>
+        owner: "{{ nginx_user }}"
+        group: "{{ nginx_user }}"
+        mode: '0644'
+
+    # ==========================================
+    # ТЕСТОВАЯ ОТПРАВКА ЛОГА
+    # ==========================================
+    - name: Отправка тестового сообщения аудита
       shell: |
-        curl -s http://localhost > /dev/null
-        curl -s http://localhost/test > /dev/null
-        curl -s http://localhost/notfound > /dev/null
-        curl -s -H "X-Forwarded-For: 1.2.3.4" http://localhost > /dev/null
+        logger -t nginx-audit "Тестовое сообщение аудита от Ansible"
       ignore_errors: yes
 
-    # 11. Проверка логов
-    - name: Проверка содержимого access.log
-      shell: tail -n 5 /var/log/nginx/access.log
-      register: access_log_check
-      changed_when: false
-
-    - name: Вывод access.log
-      debug:
-        msg: "{{ access_log_check.stdout_lines }}"
-
-    # 12. Информация о завершении
-    - name: Вывод информации о веб-сервере
+    # ==========================================
+    # ИНФОРМАЦИЯ О ЗАВЕРШЕНИИ
+    # ==========================================
+    - name: Информация о завершении
       debug:
         msg:
-          - "✅ Nginx успешно установлен и настроен!"
-          - "🌐 Откройте в браузере: http://{{ ansible_default_ipv4.address }}"
-          - "📂 Корневая директория: {{ nginx_root }}"
-          - "📋 Настройки логирования:"
-          - "   📄 Access log: /var/log/nginx/access.log"
-          - "   📄 Error log: /var/log/nginx/error.log"
-          - "   📤 syslog сервер: syslog:server=192.168.56.15:514"
-          - "   🏷️  Tag для access: nginx_access"
-          - "   🏷️  Tag для error: nginx_error"
-          - "📋 Статус Nginx: systemctl status nginx"
-          - "🔍 Для просмотра логов: tail -f /var/log/nginx/access.log"
+          - "========================================="
+          - "✅ Nginx с AUDITD установлен!"
+          - "========================================="
+          - "🌐 Веб-сервер: http://{{ ansible_default_ipv4.address }}"
+          - "========================================="
+          - "📋 Настройки AUDITD:"
+          - "   📄 Правила: /etc/audit/rules.d/nginx-audit.rules"
+          - "   📁 Логи аудита: /var/log/audit/audit.log"
+          - "   📊 Анализ: /var/log/nginx-audit/audit-analysis.log"
+          - "========================================="
+          - "📤 ОТПРАВКА НА СЕРВЕР ЛОГОВ:"
+          - "   🖥️  Сервер: {{ log_server }}:{{ log_server_port }}"
+          - "   📁 Локальная копия: /var/log/nginx-audit/audit-remote.log"
+          - "   🏷️  Tag: nginx-audit"
+          - "========================================="
+          - "📋 Команды для проверки:"
+          - "   sudo auditctl -l | grep nginx"
+          - "   sudo ausearch -k nginx_config -i"
+          - "   sudo /usr/local/bin/audit-status.sh"
+          - "   sudo /usr/local/bin/audit-tail.sh"
+          - "   sudo tail -f /var/log/nginx-audit/audit-remote.log"
+          - "========================================="
 
   handlers:
-    - name: test nginx config
-      command: nginx -t
-      listen: "reload nginx"
-
     - name: reload nginx
       service:
         name: nginx
         state: reloaded
 
-    - name: restart nginx
+    - name: restart auditd
       service:
-        name: nginx
+        name: auditd
         state: restarted
+
+    - name: restart rsyslog
+      service:
+        name: rsyslog
+        state: restarted
+
  # Создадим шаблон rsyslog-server.conf.j2     
 vagrant@ansible01:~$ mkdir ./ansible-nginx-log/templates
 vagrant@ansible01:~$ sudo nano ./ansible-nginx-log/templates/rsyslog-server.conf.j2
@@ -329,53 +697,6 @@ worker_processes auto;
 pid /run/nginx.pid;
 include /etc/nginx/modules-enabled/*.conf;
 
-# Кастомный формат логов в JSON
-log_format json_log escape=json '{'
-    '"time_local":"$time_local",'
-    '"remote_addr":"$remote_addr",'
-    '"remote_user":"$remote_user",'
-    '"request":"$request",'
-    '"status":$status,'
-    '"body_bytes_sent":$body_bytes_sent,'
-    '"request_time":$request_time,'
-    '"http_referer":"$http_referer",'
-    '"http_user_agent":"$http_user_agent",'
-    '"http_x_forwarded_for":"$http_x_forwarded_for",'
-    '"host":"$host",'
-    '"server_name":"$server_name",'
-    '"request_uri":"$request_uri",'
-    '"document_root":"$document_root",'
-    '"server_protocol":"$server_protocol",'
-    '"connection":"$connection",'
-    '"connection_requests":"$connection_requests",'
-    '"msec":"$msec",'
-    '"pipe":"$pipe",'
-    '"scheme":"$scheme",'
-    '"ssl_protocol":"$ssl_protocol",'
-    '"ssl_cipher":"$ssl_cipher",'
-    '"upstream_addr":"$upstream_addr",'
-    '"upstream_status":"$upstream_status",'
-    '"upstream_response_time":"$upstream_response_time",'
-    '"upstream_connect_time":"$upstream_connect_time",'
-    '"upstream_header_time":"$upstream_header_time",'
-    '"http_host":"$http_host",'
-    '"http_x_real_ip":"$http_x_real_ip",'
-    '"http_x_forwarded_proto":"$http_x_forwarded_proto"'
-    '}';
-
-# Стандартный формат combined (для совместимости)
-log_format combined '$remote_addr - $remote_user [$time_local] "$request" '
-                    '$status $body_bytes_sent "$http_referer" '
-                    '"$http_user_agent"';
-
-# Access_log на локальный файл и syslog сервер
-access_log /var/log/nginx/access.log json_log;
-access_log syslog:server=192.168.56.15:514,tag=nginx_access,severity=info combined;
-
-# Error_log на локальный файл и syslog сервер
-error_log /var/log/nginx/error.log warn;
-error_log syslog:server=192.168.56.15:514,tag=nginx_error,severity=error;
-
 events {
     worker_connections 768;
     multi_accept on;
@@ -383,6 +704,7 @@ events {
 }
 
 http {
+    # Основные настройки
     sendfile on;
     tcp_nopush on;
     tcp_nodelay on;
@@ -393,16 +715,25 @@ http {
     include /etc/nginx/mime.types;
     default_type application/octet-stream;
 
+    # Кодировка по умолчанию
+    charset utf-8;
+
+    # Формат логов
+    log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                    '$status $body_bytes_sent "$http_referer" '
+                    '"$http_user_agent" "$http_x_forwarded_for"';
+
     # SSL Settings
     ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers on;
 
-    # Logging Settings
-    access_log /var/log/nginx/access.log json_log;
-    access_log syslog:server=192.168.56.15:514,tag=nginx_access,severity=info combined;
-    
+    # Локальные логи
+    access_log /var/log/nginx/access.log main;
     error_log /var/log/nginx/error.log warn;
-    error_log syslog:server=192.168.56.15:514,tag=nginx_error,severity=error;
+
+    # Отправка на syslog сервер
+    access_log syslog:server={{ log_server }}:{{ log_server_port }},tag=nginx_access,severity=info main;
+    error_log syslog:server={{ log_server }}:{{ log_server_port }},tag=nginx_error,severity=error;
 
     # Gzip Settings
     gzip on;
@@ -415,14 +746,14 @@ http {
     include /etc/nginx/conf.d/*.conf;
     include /etc/nginx/sites-enabled/*;
 
-    # Настройки прокси
+    # Proxy Settings
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
 }
+
 # Создадим шаблон logrotate-remote.j2
-vagrant@ansible01:~/ansible-nginx-log$ sudo nano ./templates/logrotate-remote.j2
 # Ротация логов с удаленных серверов
 {{ log_storage_dir }}/nginx/*.log {
     daily
@@ -438,6 +769,7 @@ vagrant@ansible01:~/ansible-nginx-log$ sudo nano ./templates/logrotate-remote.j2
     create 0640 syslog syslog
     maxsize 100M
 }
+
 # Проверим структуру
 vagrant@ansible01:~/ansible-nginx-log$ ls -la templates/
 total 20
